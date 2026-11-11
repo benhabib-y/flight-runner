@@ -1,13 +1,19 @@
 name: Flight price check
 
 on:
+  # The Google Sheet starts a run every 15 minutes (GitHub's own schedule often drops runs).
+  workflow_dispatch:
   schedule:
-    - cron: "7,22,37,52 * * * *"   # every 15 minutes (odd minutes avoid GitHub's busiest times)
-  workflow_dispatch:                # adds a "Run workflow" button for manual checks
+    - cron: "41 */2 * * *"   # backup only: every 2 hours, in case the sheet's signal fails
 
 # Read-only: the job never changes anything on GitHub.
 permissions:
   contents: read
+
+# If two runs overlap, the second waits instead of running at the same time.
+concurrency:
+  group: flight-check
+  cancel-in-progress: false
 
 jobs:
   check:

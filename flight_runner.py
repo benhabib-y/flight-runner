@@ -26,6 +26,8 @@ GOOGLE_URL = ("https://www.google.com/_/FlightsFrontendUi/data/"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/140.0 Safari/537.36")
 REDIRECTS = (301, 302, 303, 307, 308)
+MAX_TRIES = 8            # Google now refuses individual requests at random; a retry usually gets through
+RUN_BUDGET_SECONDS = 420 # stop retrying after 7 minutes so a bad stretch can't hold up the next run
 REFUSED_RE = re.compile(r'"wrb\.fr",null,null,null,null,\[(\d+)')
 
 
@@ -122,6 +124,22 @@ def google_lookup(body):
     return {"status": "ok", "code": 200, "options": parse_booking(text), "rawLength": len(text)}
 
 
+def lookup_with_retry(body, deadline, stats):
+    """Retries refused/blocked lookups with growing pauses (2.5 s, 3.5 s, 4.5 s ...)."""
+    got = None
+    for attempt in range(1, MAX_TRIES + 1):
+        got = google_lookup(body)
+        if got["status"] not in ("refused", "blocked", "neterror"):
+            if attempt > 1:
+                stats["recovered"] += 1
+            return got
+        if attempt == MAX_TRIES or time.time() + 1.5 + attempt > deadline:
+            break
+        stats["retries"] += 1
+        time.sleep(1.5 + attempt)
+    return got
+
+
 def main():
     if not SHEET_URL or not SHEET_KEY:
         raise SheetError("missing the SHEET_URL or SHEET_KEY secret")
@@ -130,16 +148,18 @@ def main():
         raise SheetError("the sheet refused the request: %s" % data.get("error"))
     tasks, token = data.get("tasks", []), data.get("runToken", "")
     results, counts, google_refusing = [], {}, False
+    stats = {"retries": 0, "recovered": 0}
+    deadline = time.time() + RUN_BUDGET_SECONDS
     for t in tasks:
         res = {"row": t["row"], "sig": t["sig"], "lookups": []}
         if google_refusing:
             continue  # Google refuses in batches: don't send the rest this run
         for lk in t.get("lookups", []):
-            got = google_lookup(lk["body"])
+            got = lookup_with_retry(lk["body"], deadline, stats)
             res["lookups"].append(dict(got, seat=lk["seat"]))
             counts[got["status"]] = counts.get(got["status"], 0) + 1
             if got["status"] in ("refused", "blocked"):
-                google_refusing = True
+                google_refusing = True  # still refused after every retry: a real block, so stop this run
                 break
             if got["status"] != "ok":
                 continue
@@ -153,7 +173,8 @@ def main():
     if not out.get("ok"):
         raise SheetError("the sheet refused the results: %s" % out.get("error"))
     summary = ", ".join("%d %s" % (n, k) for k, n in sorted(counts.items())) or "none"
-    print("Trips: %d. Google lookups: %s. Sheet updated %s rows." % (len(tasks), summary, out.get("rows")))
+    print("Trips: %d. Google lookups: %s (%d retries, %d lookups rescued by a retry). Sheet updated %s rows."
+          % (len(tasks), summary, stats["retries"], stats["recovered"], out.get("rows")))
 
 
 if __name__ == "__main__":
